@@ -29,6 +29,7 @@ embassy-time = { version = "0.5", features = ["defmt", "defmt-timestamp-uptime"]
 cortex-m = { version = "0.7.7" }
 embassy-rp = { version = "0.9", features = ["defmt", "unstable-pac", "time-driver", "critical-section-impl", "rp235xa"] }
 controller = { path = "../controller" }
+sdp8xx = "0.3.0"
 
 
 [profile.release]
