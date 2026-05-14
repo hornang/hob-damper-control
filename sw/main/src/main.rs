@@ -1,7 +1,9 @@
 #![no_std]
 #![no_main]
 
-use controller::{CascadeConfig, CascadeController, DamperCommand};
+use controller::{
+    CascadeConfig, CascadeController, DamperCommand, LimitTrigger, LimitTriggerConfig,
+};
 use embassy_executor::Spawner;
 use embassy_rp::gpio::{Level, Output};
 use embassy_rp::i2c::{Config as I2cConfig, I2c};
@@ -11,7 +13,11 @@ use {defmt_rtt as _, panic_probe as _};
 
 const SDP_ADDR: u8 = 0x25;
 const SAMPLE_PERIOD_MS: u64 = 100;
-const DAMPER_TRAVEL_TIME_S: f32 = 25.0;
+const DAMPER_TRAVEL_TIME_S: f32 = 40.0;
+const PRESSURE_TRIGGER_HIGH_PA: f32 = 40.0;
+const POSITION_TRIGGER_HIGH: f32 = 0.8;
+const PRESSURE_TRIGGER_LOW_PA: f32 = 10.0;
+const POSITION_TRIGGER_LOW: f32 = 0.5;
 // Drive against the closed end stop a bit longer than full travel so
 // that the actuator is guaranteed to be at position 0.0 at startup.
 const HOMING_DURATION_MS: u64 = 30_000;
@@ -20,8 +26,10 @@ const HOMING_DURATION_MS: u64 = 30_000;
 async fn main(_spawner: Spawner) -> ! {
     let p = embassy_rp::init(Default::default());
 
-    let mut open_pin = Output::new(p.PIN_21, Level::Low);
-    let mut close_pin = Output::new(p.PIN_22, Level::Low);
+    let mut open_pin = Output::new(p.PIN_21, Level::High);
+    let mut close_pin = Output::new(p.PIN_20, Level::High);
+    let mut house_fan = Output::new(p.PIN_19, Level::High);
+    let mut output_enable_inverse = Output::new(p.PIN_22, Level::Low);
 
     let i2c = I2c::new_blocking(p.I2C0, p.PIN_1, p.PIN_0, I2cConfig::default());
     let sdp = Sdp8xx::new(i2c, SDP_ADDR, Delay);
@@ -44,9 +52,17 @@ async fn main(_spawner: Spawner) -> ! {
         kd: 0.0,
         sample_time_s: (SAMPLE_PERIOD_MS as f32) / 1000.0,
         damper_travel_time_s: DAMPER_TRAVEL_TIME_S,
-        position_deadband: 0.02,
+        position_deadband: 0.05,
         initial_position: 0.0,
-        pressure_setpoint: 50.0,
+        pressure_setpoint: 13.0,
+        pressure_filter_tc_s: 0.5,
+    });
+
+    let mut pressure_trigger = LimitTrigger::new(LimitTriggerConfig {
+        pressure_high: PRESSURE_TRIGGER_HIGH_PA,
+        position_high: POSITION_TRIGGER_HIGH,
+        pressure_low: PRESSURE_TRIGGER_LOW_PA,
+        position_low: POSITION_TRIGGER_LOW,
     });
 
     defmt::info!("Entering control loop");
@@ -57,16 +73,23 @@ async fn main(_spawner: Spawner) -> ! {
                 let cmd = ctrl.update(pressure);
                 apply_command(cmd, &mut open_pin, &mut close_pin);
 
+                let triggered =
+                    pressure_trigger.update(ctrl.filtered_pressure(), ctrl.estimated_position());
+                apply_trigger(triggered, &mut house_fan);
+
                 defmt::info!(
-                    "p={=f32}Pa pos={=f32} cmd={}",
-                    pressure,
+                    "p={=f32}\tPa pos={=f32}\tsp={=f32}\tcmd={} trig={=bool}",
+                    ctrl.filtered_pressure(),
                     ctrl.estimated_position(),
+                    ctrl.position_setpoint(),
                     command_str(cmd),
+                    triggered,
                 );
             }
             Err(_) => {
                 defmt::error!("SDP read failed; stopping actuator");
                 apply_command(DamperCommand::Stop, &mut open_pin, &mut close_pin);
+                apply_trigger(false, &mut house_fan);
             }
         }
 
@@ -77,17 +100,26 @@ async fn main(_spawner: Spawner) -> ! {
 fn apply_command<'a>(cmd: DamperCommand, open_pin: &mut Output<'a>, close_pin: &mut Output<'a>) {
     match cmd {
         DamperCommand::Open => {
-            close_pin.set_low();
-            open_pin.set_high();
+            close_pin.set_high();
+            open_pin.set_low();
         }
         DamperCommand::Close => {
-            open_pin.set_low();
-            close_pin.set_high();
-        }
-        DamperCommand::Stop => {
-            open_pin.set_low();
+            open_pin.set_high();
             close_pin.set_low();
         }
+        DamperCommand::Stop => {
+            open_pin.set_high();
+            close_pin.set_high();
+        }
+    }
+}
+
+fn apply_trigger<'a>(active: bool, pin: &mut Output<'a>) {
+    // Active-low polarity, matching the relay outputs.
+    if active {
+        pin.set_low();
+    } else {
+        pin.set_high();
     }
 }
 

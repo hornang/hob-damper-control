@@ -12,6 +12,83 @@ pub enum DamperCommand {
     Stop,
 }
 
+/// First-order IIR lowpass filter (exponential moving average):
+/// `y[n] = y[n-1] + alpha * (x[n] - y[n-1])`, with
+/// `alpha = dt / (tau + dt)` for a continuous time constant `tau`.
+/// A non-positive time constant disables filtering (passthrough).
+/// The first sample is passed through unfiltered to avoid a startup
+/// transient from a zero-initialized state.
+pub struct LowpassFilter {
+    alpha: f32,
+    state: Option<f32>,
+}
+
+impl LowpassFilter {
+    pub fn new(time_constant_s: f32, sample_time_s: f32) -> Self {
+        let alpha = if time_constant_s <= 0.0 {
+            1.0
+        } else {
+            sample_time_s / (time_constant_s + sample_time_s)
+        };
+        Self { alpha, state: None }
+    }
+
+    pub fn update(&mut self, sample: f32) -> f32 {
+        let next = match self.state {
+            Some(prev) => prev + self.alpha * (sample - prev),
+            None => sample,
+        };
+        self.state = Some(next);
+        next
+    }
+
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+}
+
+pub struct LimitTriggerConfig {
+    /// Pressure must exceed this for the trigger to activate.
+    pub pressure_high: f32,
+    /// Position must exceed this for the trigger to activate.
+    pub position_high: f32,
+    /// Pressure must drop below this for the trigger to deactivate.
+    pub pressure_low: f32,
+    /// Position must drop below this for the trigger to deactivate.
+    pub position_low: f32,
+}
+
+/// Two-input latching trigger.
+///
+/// Activates when `pressure > pressure_high` AND `position > position_high`.
+/// Deactivates when `pressure < pressure_low` AND `position < position_low`.
+/// In between either condition, the output latches its current state.
+pub struct LimitTrigger {
+    cfg: LimitTriggerConfig,
+    active: bool,
+}
+
+impl LimitTrigger {
+    pub fn new(cfg: LimitTriggerConfig) -> Self {
+        Self { cfg, active: false }
+    }
+
+    pub fn update(&mut self, pressure: f32, position: f32) -> bool {
+        if self.active {
+            if pressure < self.cfg.pressure_low && position < self.cfg.position_low {
+                self.active = false;
+            }
+        } else if pressure > self.cfg.pressure_high && position > self.cfg.position_high {
+            self.active = true;
+        }
+        self.active
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
 /// Estimates damper position by integrating the time spent driving in
 /// each direction. There is no position feedback from the actuator, so
 /// this estimate drifts over long horizons; it is intended to be reset
@@ -129,9 +206,12 @@ pub struct CascadeController {
     outer: OuterPressureController,
     inner: InnerPositionController,
     estimator: PositionEstimator,
+    pressure_filter: LowpassFilter,
     pressure_setpoint: f32,
     sample_time_s: f32,
     last_command: DamperCommand,
+    position_setpoint: f32,
+    filtered_pressure: f32,
 }
 
 pub struct CascadeConfig {
@@ -153,6 +233,9 @@ pub struct CascadeConfig {
     pub initial_position: f32,
     /// Target differential pressure in Pa.
     pub pressure_setpoint: f32,
+    /// Time constant for the pressure-measurement lowpass filter, in
+    /// seconds. Set to 0.0 to disable filtering.
+    pub pressure_filter_tc_s: f32,
 }
 
 impl CascadeController {
@@ -161,9 +244,12 @@ impl CascadeController {
             outer: OuterPressureController::new(cfg.kp, cfg.ki, cfg.kd, cfg.sample_time_s),
             inner: InnerPositionController::new(cfg.position_deadband),
             estimator: PositionEstimator::new(cfg.damper_travel_time_s, cfg.initial_position),
+            pressure_filter: LowpassFilter::new(cfg.pressure_filter_tc_s, cfg.sample_time_s),
             pressure_setpoint: cfg.pressure_setpoint,
             sample_time_s: cfg.sample_time_s,
             last_command: DamperCommand::Stop,
+            position_setpoint: 0.0,
+            filtered_pressure: 0.0,
         }
     }
 
@@ -173,6 +259,14 @@ impl CascadeController {
 
     pub fn estimated_position(&self) -> f32 {
         self.estimator.position()
+    }
+
+    pub fn position_setpoint(&self) -> f32 {
+        self.position_setpoint
+    }
+
+    pub fn filtered_pressure(&self) -> f32 {
+        self.filtered_pressure
     }
 
     /// Reset the position estimate, e.g. after driving to a known
@@ -186,7 +280,12 @@ impl CascadeController {
         // interval before deciding on the next command.
         self.estimator.update(self.last_command, self.sample_time_s);
 
-        let desired_position = self.outer.compute(pressure, self.pressure_setpoint);
+        let filtered = self.pressure_filter.update(pressure);
+        self.filtered_pressure = filtered;
+
+        let desired_position = self.outer.compute(filtered, self.pressure_setpoint);
+        self.position_setpoint = desired_position;
+
         let command = self
             .inner
             .compute(desired_position, self.estimator.position());
@@ -220,6 +319,65 @@ mod tests {
             e.update(DamperCommand::Close, 0.1);
         }
         assert_eq!(e.position(), 0.0);
+    }
+
+    #[test]
+    fn lowpass_passthrough_when_disabled() {
+        let mut f = LowpassFilter::new(0.0, 0.1);
+        assert_eq!(f.update(10.0), 10.0);
+        assert_eq!(f.update(-5.0), -5.0);
+    }
+
+    #[test]
+    fn lowpass_first_sample_initializes_state() {
+        let mut f = LowpassFilter::new(1.0, 0.1);
+        assert_eq!(f.update(42.0), 42.0);
+    }
+
+    #[test]
+    fn lowpass_converges_to_step_input() {
+        // tau = 0.5 s, dt = 0.1 s; 50 samples = 10 time constants.
+        let mut f = LowpassFilter::new(0.5, 0.1);
+        f.update(0.0);
+        let mut y = 0.0;
+        for _ in 0..50 {
+            y = f.update(1.0);
+        }
+        assert!((y - 1.0).abs() < 1e-3, "got {}", y);
+    }
+
+    fn trigger() -> LimitTrigger {
+        LimitTrigger::new(LimitTriggerConfig {
+            pressure_high: 40.0,
+            position_high: 0.8,
+            pressure_low: 10.0,
+            position_low: 0.3,
+        })
+    }
+
+    #[test]
+    fn limit_trigger_requires_both_highs_to_activate() {
+        let mut t = trigger();
+        assert!(!t.update(50.0, 0.5), "position below high");
+        assert!(!t.update(30.0, 0.9), "pressure below high");
+        assert!(t.update(50.0, 0.9), "both above high");
+    }
+
+    #[test]
+    fn limit_trigger_requires_both_lows_to_deactivate() {
+        let mut t = trigger();
+        assert!(t.update(50.0, 0.9));
+        assert!(t.update(5.0, 0.5), "position above low — hold");
+        assert!(t.update(20.0, 0.1), "pressure above low — hold");
+        assert!(!t.update(5.0, 0.1), "both below low — release");
+    }
+
+    #[test]
+    fn limit_trigger_latches_in_middle_zone() {
+        let mut t = trigger();
+        assert!(!t.update(25.0, 0.5), "middle zone, inactive stays inactive");
+        assert!(t.update(50.0, 0.9));
+        assert!(t.update(25.0, 0.5), "middle zone, active stays active");
     }
 
     #[test]
@@ -267,6 +425,7 @@ mod tests {
             position_deadband: 0.02,
             initial_position: 0.0,
             pressure_setpoint: 0.0,
+            pressure_filter_tc_s: 0.0,
         });
 
         let mut plant = Plant {
